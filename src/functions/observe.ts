@@ -14,7 +14,7 @@ import { getFinalizeIdleMs, isAutoCompressEnabled } from "../config.js";
 import { buildSyntheticCompression } from "./compress-synthetic.js";
 import { isCaptureKey, markCaptureEventDeleted } from "../capture/event-record.js";
 import { claimBackfillPrompt, isBackfillPrompt, recordLivePrompt } from "../capture/prompt-ledger.js";
-import { getSearchIndex, getVectorIndex, scheduleIndexSave, vectorIndexAddGuarded, vectorIndexRemove } from "./search.js";
+import { getEmbeddingProvider, getSearchIndex, getVectorIndex, scheduleIndexSave, vectorIndexAddGuarded, vectorIndexRemove } from "./search.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { safeAudit } from "./audit.js";
 import { getAgentId } from "../config.js";
@@ -23,9 +23,10 @@ import { saveImageToDisk } from "../utils/image-store.js";
 import { withoutObservationSource } from "./observation-source.js";
 import { budgetLiveObservationSource } from "./observation-source-budget.js";
 import { observationEmbedText } from "../state/memory-utils.js";
-import { markCompressionDispatchFailed, pendingCompression } from "./compression-state.js";
+import { compressionRaw, markCompressionDispatchFailed, pendingCompression } from "./compression-state.js";
 import { requestSummaryRefresh } from "./summary-state.js";
 import { scheduleSessionFinalize } from "./session-finalize.js";
+import { givenTitle, isRenamedSince, takeFromPrompt } from "./session-title.js";
 
 const DEFAULT_EVICTION_IMPORTANCE = 5;
 
@@ -123,6 +124,25 @@ export function extractImage(d: unknown): string | undefined {
   return undefined;
 }
 
+async function indexCapture(obs: CompressedObservation): Promise<void> {
+  const vectors = getVectorIndex();
+  if (vectors?.captureVectors?.restore(vectors, obs, getEmbeddingProvider())) {
+    scheduleIndexSave();
+    return;
+  }
+  const receipts = vectors?.captureVectors;
+  await vectorIndexAddGuarded(
+    obs.id, obs.sessionId, observationEmbedText(obs),
+    { kind: "synthetic", logId: obs.id },
+    vectors && receipts ? async (embedding, isCurrent) => {
+      if (!isCurrent()) return false;
+      vectors.add(obs.id, obs.sessionId, embedding);
+      await receipts.save(obs, getEmbeddingProvider(), embedding);
+      return true;
+    } : undefined,
+  );
+}
+
 export async function restoreIndexEntries(obs: CompressedObservation): Promise<void> {
   if (typeof obs.title !== "string" || !obs.sessionId) return;
   const search = getSearchIndex();
@@ -132,10 +152,7 @@ export async function restoreIndexEntries(obs: CompressedObservation): Promise<v
   }
   const vectors = getVectorIndex();
   if (vectors && !vectors.has(obs.id)) {
-    await vectorIndexAddGuarded(obs.id, obs.sessionId, observationEmbedText(obs), {
-      kind: "synthetic",
-      logId: obs.id,
-    });
+    await indexCapture(obs);
   }
 }
 
@@ -197,6 +214,10 @@ export function registerObserveFunction(
           toolName,
           dedupInput,
           dedupOutput,
+          {
+            agentId: typeof d["agent_id"] === "string" && d["agent_id"] ? d["agent_id"] : undefined,
+            agentType: typeof d["agent_type"] === "string" && d["agent_type"] ? d["agent_type"] : undefined,
+          },
         );
         if (dedupMap.isDuplicate(dedupHash)) {
           recordDedupSkip();
@@ -230,6 +251,8 @@ export function registerObserveFunction(
 
       if (typeof sanitizedRaw === "object" && sanitizedRaw !== null) {
         const d = sanitizedRaw as Record<string, unknown>;
+        if (typeof d["agent_id"] === "string" && d["agent_id"]) raw.executionAgentId = d["agent_id"];
+        if (typeof d["agent_type"] === "string" && d["agent_type"]) raw.executionAgentType = d["agent_type"];
         if (TOOL_HOOKS.has(payload.hookType)) {
           raw.toolName = d["tool_name"] as string | undefined;
           raw.toolInput = d["tool_input"];
@@ -262,13 +285,21 @@ export function registerObserveFunction(
       const pendingImageData = extractedImage;
       const submittedPrompt =
         payload.hookType === "prompt_submit" && typeof raw.userPrompt === "string" ? raw.userPrompt : undefined;
+      // OpenCode sends the title it gave the session in an event of its own.
+      const agentTitle = (payload.hookType as string) === "session_updated"
+        ? givenTitle((sanitizedRaw as { title?: unknown } | null)?.title)
+        : undefined;
       const backfillPrompt = submittedPrompt && isBackfillPrompt(payload.data) ? submittedPrompt : undefined;
       const livePrompt = submittedPrompt && !backfillPrompt ? submittedPrompt : undefined;
       const promptRef = durable || typeof payload.eventId !== "string" ? obsId : payload.eventId;
 
       return withKeyedLock(`obs:${payload.sessionId}`, async () => {
-        const existing = await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
-        const stored = durable ? existing.find((o) => o?.id === obsId) : undefined;
+        const direct = durable
+          ? await kv.get<CompressedObservation>(KV.observations(payload.sessionId), obsId).catch(() => null)
+          : null;
+        const keyed = direct?.id === obsId ? direct : undefined;
+        const existing = keyed ? [] : await kv.list<CompressedObservation>(KV.observations(payload.sessionId));
+        const stored = keyed ?? (durable ? existing.find((o) => o?.id === obsId) : undefined);
         if (stored) {
           if (livePrompt) await recordLivePrompt(kv, payload.sessionId, livePrompt, promptRef);
           await restoreIndexEntries(stored);
@@ -283,12 +314,7 @@ export function registerObserveFunction(
         // undefined). Env AGENT_ID only fires when no session row
         // exists yet — otherwise an unscoped session would get
         // retroactively scoped by a later AGENT_ID export.
-        const existingSession = await kv.get<{
-          agentId?: string;
-          observationCount?: number;
-          firstPrompt?: string;
-          status?: Session["status"];
-        }>(KV.sessions, payload.sessionId);
+        const existingSession = await kv.get<Partial<Session>>(KV.sessions, payload.sessionId);
         const inheritedAgentId = existingSession
           ? existingSession.agentId
           : getAgentId();
@@ -319,7 +345,6 @@ export function registerObserveFunction(
           }
         }
 
-        const autoCompress = isAutoCompressEnabled();
         const finalizeIdleMs = getFinalizeIdleMs();
         if (existingSession && existingSession.status !== "active") {
           const dueAt = Date.now() + finalizeIdleMs;
@@ -333,6 +358,7 @@ export function registerObserveFunction(
         const plannedIds = new Set(plannedVictims.map((o) => o.id));
         const unbudgeted = buildSyntheticCompression(raw);
         const synthetic = budgetLiveObservationSource(unbudgeted, existing.filter((o) => !plannedIds.has(o?.id)));
+        let autoCompress = isAutoCompressEnabled() && compressionRaw(synthetic) !== null;
         if (autoCompress) synthetic.compression = pendingCompression();
         try {
           await kv.set(KV.observations(payload.sessionId), obsId, synthetic);
@@ -393,6 +419,10 @@ export function registerObserveFunction(
             if (JSON.stringify(rebudgeted.source) !== JSON.stringify(synthetic.source)) {
               if (rebudgeted.source) synthetic.source = rebudgeted.source;
               else delete synthetic.source;
+              if (autoCompress && compressionRaw(synthetic) === null) {
+                delete synthetic.compression;
+                autoCompress = false;
+              }
               await kv.set(KV.observations(payload.sessionId), obsId, synthetic).catch((err) => {
                 logger.warn("Session cap source re-budget write failed", {
                   sessionId: payload.sessionId,
@@ -429,14 +459,15 @@ export function registerObserveFunction(
             updates.push({ type: "set", path: "status", value: "active" });
             updates.push({ type: "remove", path: "endedAt" });
           }
-          if (!session.firstPrompt && typeof raw.userPrompt === "string") {
-            const trimmed = raw.userPrompt.replace(/\s+/g, " ").trim();
-            if (trimmed.length > 0) {
-              updates.push({
-                type: "set",
-                path: "firstPrompt",
-                value: trimmed.slice(0, 200),
-              });
+          if (agentTitle && !isRenamedSince(session, raw.timestamp)) {
+            updates.push(
+              { type: "set", path: "title", value: agentTitle },
+              { type: "set", path: "agentTitleAt", value: raw.timestamp },
+              { type: "remove", path: "titleAt" },
+            );
+          } else if (submittedPrompt) {
+            for (const [path, value] of Object.entries(takeFromPrompt(session, submittedPrompt, raw.timestamp))) {
+              updates.push({ type: "set", path, value });
             }
           }
           await kv.update(KV.sessions, payload.sessionId, updates);
@@ -454,10 +485,6 @@ export function registerObserveFunction(
           // the observation payload — but only when project + cwd are
           // present (HookPayload contract). Older test payloads without
           // those fields keep their original no-op behaviour.
-          const trimmedPrompt =
-            typeof raw.userPrompt === "string"
-              ? raw.userPrompt.replace(/\s+/g, " ").trim().slice(0, 200)
-              : undefined;
           const ts = new Date().toISOString();
           const startedAt = payload.timestamp ?? ts;
           await kv.set(KV.sessions, payload.sessionId, {
@@ -469,9 +496,8 @@ export function registerObserveFunction(
             status: "active",
             observationCount: 1,
             ...(inheritedAgentId ? { agentId: inheritedAgentId } : {}),
-            ...(trimmedPrompt && trimmedPrompt.length > 0
-              ? { firstPrompt: trimmedPrompt }
-              : {}),
+            ...(agentTitle ? { title: agentTitle, agentTitleAt: raw.timestamp } : {}),
+            ...(submittedPrompt ? takeFromPrompt({}, submittedPrompt, raw.timestamp) : {}),
           });
           await addSessionToProjectIndex(kv, payload.project, {
             id: payload.sessionId,
@@ -487,12 +513,7 @@ export function registerObserveFunction(
 
         getSearchIndex().add(synthetic);
         scheduleIndexSave();
-        await vectorIndexAddGuarded(
-          synthetic.id,
-          synthetic.sessionId,
-          observationEmbedText(synthetic),
-          { kind: "synthetic", logId: synthetic.id },
-        );
+        await indexCapture(synthetic);
         emitLiveEvent({
           id: `compressed-${obsId}`,
           type: "compressed_observation",

@@ -1,4 +1,6 @@
-import { isLoopbackUrl, resolveClientSecret } from "../secret-store.js";
+import { isLoopbackUrl, managedDaemonSecret, readClientFileSettings, readEnvFileValue, resolveClientSecret, secretTransportAllowed } from "../secret-store.js";
+
+export { secretTransportAllowed };
 
 const OPTION_PREFIX = "CLAUDE_PLUGIN_OPTION_";
 const DEFAULT_URL = "http://localhost:3111";
@@ -26,27 +28,39 @@ export function hookSetting(
   return filled(env[name]);
 }
 
-export function resolveSettingSecret(url: string, env: NodeJS.ProcessEnv = process.env): string {
-  const secretEnv: NodeJS.ProcessEnv = { ...env };
-  const explicit = hookSetting("AGENTMEMORY_SECRET", env);
-  if (explicit === undefined) delete secretEnv["AGENTMEMORY_SECRET"];
-  else secretEnv["AGENTMEMORY_SECRET"] = explicit;
-  return resolveClientSecret(url, secretEnv);
+export function contextInjectionEnabled(): boolean {
+  const name = "AGENTMEMORY_INJECT_CONTEXT";
+  return (process.env[name] ?? readEnvFileValue(name)) === "true";
 }
 
-export function secretTransportAllowed(url: string): boolean {
-  try {
-    return new URL(url).protocol === "https:" || isLoopbackUrl(url);
-  } catch {
-    return false;
-  }
+export function endpointSettings(env: NodeJS.ProcessEnv = process.env) {
+  const hostUrl = hookSetting("AGENTMEMORY_URL", env);
+  const file = env.AGENTMEMORY_CREDENTIAL_MODE === "explicit"
+    ? undefined : readClientFileSettings(env.AGENTMEMORY_ENV_FILE);
+  const url = hostUrl || file?.url || DEFAULT_URL;
+  const fromFile = !hostUrl && !!file?.url;
+  const inheritedUrl = filled(env.AGENTMEMORY_URL);
+  const changed = inheritedUrl && inheritedUrl.replace(/\/+$/, "") !== url.replace(/\/+$/, "");
+  const secret = changed && !(`${OPTION_PREFIX}AGENTMEMORY_SECRET` in env)
+    ? undefined : hookSetting("AGENTMEMORY_SECRET", env);
+  return {
+    url,
+    fromFile,
+    resolveSecret: () => {
+      // Changing the destination in a file cannot redirect the host's credentials.
+      if (fromFile && new URL(url).href.replace(/\/+$/, "") !== DEFAULT_URL) {
+        if (!isLoopbackUrl(url) || !secretTransportAllowed(url)) return "";
+        return file.secret || managedDaemonSecret(url);
+      }
+      return resolveClientSecret(url, { ...env, AGENTMEMORY_SECRET: secret }, file);
+    },
+  };
 }
 
 export function resolveHookEndpoint(env: NodeJS.ProcessEnv = process.env): HookEndpoint {
-  const url = hookSetting("AGENTMEMORY_URL", env) || DEFAULT_URL;
-  const secret = resolveSettingSecret(url, env);
+  const { url, resolveSecret } = endpointSettings(env);
   const blocked = !secretTransportAllowed(url);
-  return { url, secret: blocked ? "" : secret, blocked };
+  return { url, secret: blocked ? "" : resolveSecret(), blocked };
 }
 
 let blockedNoticeShown = false;
