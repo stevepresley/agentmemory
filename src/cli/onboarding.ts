@@ -26,9 +26,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as p from "@clack/prompts";
 import { appendFileSync, readFileSync } from "node:fs";
+import { __resetEnvFileCache, detectLlmProviderKind, envFilePath } from "../config.js";
 import { readPrefs, writePrefs } from "./preferences.js";
 import { ADAPTERS, resolveAdapter, runAdapter } from "./connect/index.js";
 import type { ConnectResult } from "./connect/types.js";
+import { isInjectContextEnabled } from "../inject-context.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -97,9 +99,12 @@ function findEnvExample(): string | null {
 }
 
 async function seedEnvFile(provider: string | null): Promise<string | null> {
-  const target = join(homedir(), ".agentmemory", ".env");
-  const dir = dirname(target);
-  await mkdir(dir, { recursive: true });
+  const target = envFilePath();
+  try {
+    await mkdir(dirname(target), { recursive: true });
+  } catch {
+    return null;
+  }
 
   const template = findEnvExample();
   if (template && !existsSync(target)) {
@@ -134,7 +139,7 @@ export interface OnboardingResult {
   provider: string | null;
 }
 
-function shouldSkipInteractiveOnboarding(): boolean {
+export function shouldSkipInteractiveOnboarding(): boolean {
   const ci = process.env["CI"];
   return (
     process.stdin.isTTY !== true ||
@@ -196,7 +201,7 @@ export async function runOnboarding(): Promise<OnboardingResult> {
   const providerPicked = await p.select<string>({
     message: "Which LLM provider should agentmemory use for compress/consolidate?",
     options: PROVIDERS.map(({ value, label }) => ({ value, label })),
-    initialValue: "anthropic",
+    initialValue: "skip",
   });
   if (p.isCancel(providerPicked)) {
     p.cancel("Setup cancelled. Re-run any time with: agentmemory --reset");
@@ -228,10 +233,12 @@ export async function runOnboarding(): Promise<OnboardingResult> {
 
   const prefsLocation = join(homedir(), ".agentmemory", "preferences.json");
   const lines = [`✓ Saved preferences to ${prefsLocation}`];
-  if (envPath) {
+  if (envPath && providerWritten) {
     lines.push(`✓ Wrote ${envPath} (edit to add your API key)`);
+  } else if (envPath) {
+    lines.push(`! Could not change ${envPath}`);
   } else {
-    lines.push(`! Could not write ~/.agentmemory/.env — run \`agentmemory init\` after this completes.`);
+    lines.push(`! Could not write ${envFilePath()} — run \`agentmemory init\` after this completes.`);
   }
   if (provider) {
     const envKey = PROVIDERS.find((x) => x.value === provider)?.envKey;
@@ -243,7 +250,11 @@ export async function runOnboarding(): Promise<OnboardingResult> {
       );
     }
   } else if (providerWritten) {
-    lines.push("  No LLM provider chosen. LLM summaries and compression stay off.");
+    lines.push(
+      detectLlmProviderKind() === "llm"
+        ? "  No LLM provider chosen. AGENTMEMORY_ALLOW_AGENT_SDK=true is set, so the Claude Agent SDK writes summaries. Remove it to turn them off."
+        : "  No LLM provider chosen. LLM summaries and compression stay off.",
+    );
   } else {
     lines.push(`  ! Could not remove AGENTMEMORY_LLM_PROVIDER from ${envPath}. Delete that line to keep LLM features off.`);
   }
@@ -257,13 +268,22 @@ export async function runOnboarding(): Promise<OnboardingResult> {
 }
 
 export function setLlmProviderInEnv(envPath: string | null, provider: string | null): boolean {
-  if (provider === null) delete process.env["AGENTMEMORY_LLM_PROVIDER"];
+  // The worker starts in this process, so an older choice in its environment or in the cached file may not win.
+  delete process.env["AGENTMEMORY_LLM_PROVIDER"];
+  __resetEnvFileCache();
+  const written = writeLlmProvider(envPath, provider);
+  // The choice still counts for this run. An empty value stands for none, also when the old line is still in the file.
+  if (!written) process.env["AGENTMEMORY_LLM_PROVIDER"] = provider ?? "";
+  return written;
+}
+
+function writeLlmProvider(envPath: string | null, provider: string | null): boolean {
   if (!envPath || !existsSync(envPath)) return provider === null;
   try {
     const current = readFileSync(envPath, "utf-8");
     const kept = current
       .split("\n")
-      .filter((entry) => !/^\s*AGENTMEMORY_LLM_PROVIDER\s*=/.test(entry))
+      .filter((entry) => !/^\s*(?:export\s+)?AGENTMEMORY_LLM_PROVIDER\s*=/.test(entry))
       .join("\n");
     const next = provider === null
       ? kept
@@ -279,7 +299,8 @@ function enableInjectContextInEnv(envPath: string | null): boolean {
   if (!envPath || !existsSync(envPath)) return false;
   try {
     const current = readFileSync(envPath, "utf-8");
-    if (/^\s*AGENTMEMORY_INJECT_CONTEXT\s*=\s*true\b/m.test(current)) {
+    const existing = current.match(/^\s*AGENTMEMORY_INJECT_CONTEXT\s*=\s*(.*)$/m);
+    if (isInjectContextEnabled(existing?.[1]?.trim())) {
       return true;
     }
     const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
@@ -312,14 +333,14 @@ async function maybePromptContextInjection(envPath: string | null): Promise<void
   if (enable === true) {
     const wrote = enableInjectContextInEnv(envPath);
     if (wrote) {
-      p.log.success("Context injection enabled (AGENTMEMORY_INJECT_CONTEXT=true).");
+      p.log.success("Context injection enabled (AGENTMEMORY_INJECT_CONTEXT=true or 1).");
     } else {
       p.log.warn(
-        "Could not update ~/.agentmemory/.env. Set AGENTMEMORY_INJECT_CONTEXT=true there to enable it.",
+        `Could not update ${envFilePath()}. Set AGENTMEMORY_INJECT_CONTEXT=true or 1 there to enable it`,
       );
     }
   } else {
-    p.log.info("Context injection left off. Set AGENTMEMORY_INJECT_CONTEXT=true later to enable.");
+    p.log.info("Context injection left off. Set AGENTMEMORY_INJECT_CONTEXT=true or 1 later to enable.");
   }
 }
 
@@ -339,6 +360,7 @@ async function wireSelectedAgents(agents: string[]): Promise<void> {
   const wired: string[] = [];
   const manual: { name: string; docs?: string }[] = [];
   const failed: { name: string; reason: string }[] = [];
+  const next: string[] = [];
 
   for (const name of agents) {
     const adapter = resolveAdapter(name);
@@ -361,6 +383,7 @@ async function wireSelectedAgents(agents: string[]): Promise<void> {
       case "installed":
       case "already-wired":
         wired.push(name);
+        if (result.next) next.push(result.next);
         break;
       case "stub":
         manual.push({ name, docs: adapter.docs });
@@ -388,5 +411,6 @@ async function wireSelectedAgents(agents: string[]): Promise<void> {
   if (summary.length === 0) {
     summary.push("No agents were wired.");
   }
+  summary.push(...next);
   p.note(summary.join("\n"), "wire summary");
 }

@@ -33,6 +33,7 @@ describe("omp extension", () => {
   beforeEach(() => {
     fixtureHome = mkdtempSync(join(tmpdir(), "omp-extension-"));
     vi.stubEnv("HOME", fixtureHome);
+    vi.stubEnv("USERPROFILE", fixtureHome);
     vi.stubEnv("AGENTMEMORY_CAPTURE_SPOOL_DIR", join(fixtureHome, "spool"));
     vi.stubEnv("AGENTMEMORY_URL", "http://127.0.0.1:43392");
     vi.stubEnv("AGENTMEMORY_SECRET", "");
@@ -117,6 +118,7 @@ describe("omp extension", () => {
     const home = mkdtempSync(join(tmpdir(), "omp-auth-"));
     try {
       vi.stubEnv("HOME", home);
+      vi.stubEnv("USERPROFILE", home);
       vi.stubEnv("AGENTMEMORY_SECRET", "");
       mkdirSync(join(home, ".agentmemory"));
       writeFileSync(join(home, ".agentmemory", "secret"), "local-fixture-secret\n");
@@ -241,8 +243,8 @@ describe("omp extension", () => {
     expect(await handlers.get("session.compacting")!({ sessionId: "first" })).toEqual({ context: ["compaction memory"] });
   });
 
-  it("injects optional enrichment as a valid custom message without changing tool content", async () => {
-    vi.stubEnv("AGENTMEMORY_INJECT_CONTEXT", "1");
+  it.each(["1", "true"])("injects optional enrichment as a valid custom message without changing tool content when AGENTMEMORY_INJECT_CONTEXT=%s", async (flag) => {
+    vi.stubEnv("AGENTMEMORY_INJECT_CONTEXT", flag);
     const { handlers, ctx } = extension();
     await handlers.get("session_start")!({}, ctx);
     handlers.get("tool_call")!({ toolName: "read", input: { path: "sample.ts" } });

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { hookAuthHeaders, hookSetting, reportBlockedTransport, resolveHookEndpoint } from "./_endpoint.js";
 import { resolveProject, hookCwd } from "./_project.js";
+import { isInjectContextEnabled } from "../inject-context.js";
 
 function isSdkChildContext(payload: unknown): boolean {
   if (process.env["AGENTMEMORY_SDK_CHILD"] === "1") return true;
@@ -8,7 +9,7 @@ function isSdkChildContext(payload: unknown): boolean {
   return (payload as { entrypoint?: unknown }).entrypoint === "sdk-ts";
 }
 
-const INJECT_CONTEXT = process.env["AGENTMEMORY_INJECT_CONTEXT"] === "true";
+const INJECT_CONTEXT = isInjectContextEnabled(process.env["AGENTMEMORY_INJECT_CONTEXT"]);
 
 const ENDPOINT = resolveHookEndpoint();
 const REST_URL = ENDPOINT.url;
@@ -70,7 +71,8 @@ async function main() {
 
   const normalizedToolName = toolName.toLowerCase();
   const fileTools = ["edit", "write", "create", "read", "view", "glob", "grep"];
-  if (!fileTools.includes(normalizedToolName)) return;
+  const isPatch = normalizedToolName === "apply_patch";
+  if (!isPatch && !fileTools.includes(normalizedToolName)) return;
 
   const rawToolInput = data.tool_input ?? data.toolArgs;
   const toolInput =
@@ -84,9 +86,19 @@ async function main() {
     normalizedToolName === "grep"
       ? ["path", "file"]
       : ["file_path", "path", "file", "pattern"];
-  for (const key of fileKeys) {
-    const val = toolInput[key];
-    if (typeof val === "string" && val.length > 0) files.push(val);
+  if (isPatch) {
+    const patch = [rawToolInput, toolInput["patch"], toolInput["input"], toolInput["command"]].find(
+      (value): value is string => typeof value === "string",
+    );
+    for (const match of (patch ?? "").matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/gm)) {
+      const file = match[1]!.trim();
+      if (file && !files.includes(file)) files.push(file);
+    }
+  } else {
+    for (const key of fileKeys) {
+      const val = toolInput[key];
+      if (typeof val === "string" && val.length > 0) files.push(val);
+    }
   }
   if (files.length === 0) return;
 
@@ -112,6 +124,7 @@ async function main() {
 
   try {
     const res = await fetch(`${REST_URL}/agentmemory/enrich`, {
+      redirect: "error",
       method: "POST",
       headers: authHeaders(),
       body: JSON.stringify({
