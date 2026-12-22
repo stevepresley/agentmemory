@@ -6,7 +6,7 @@ import { cleanCapture, createCapture } from "./capture.js";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { guardPlaintextBearerAuth, resolveSecret } from "./security.js";
+import { assertSecureTransport, resolveSecret } from "./security.js";
 import { isInjectContextEnabled } from "../../src/inject-context.js";
 
 type TextBlock = { type?: string; text?: string };
@@ -135,7 +135,7 @@ async function requestAgentMemory(
   if (options?.body !== undefined) headers["Content-Type"] = "application/json";
   if (secret) headers["Authorization"] = `Bearer ${secret}`;
   try {
-    guardPlaintextBearerAuth(baseUrl, secret);
+    assertSecureTransport(baseUrl);
     const response = await fetch(url, {
       method,
       redirect: "error",
@@ -155,7 +155,7 @@ async function callAgentMemory<T>(pathname: string, options?: Parameters<typeof 
 }
 
 export default function agentmemoryExtension(pi: ExtensionAPI) {
-  guardPlaintextBearerAuth(getBaseUrl(), resolveSecret(getBaseUrl(), process.env["AGENTMEMORY_SECRET"]));
+  assertSecureTransport(getBaseUrl());
 
   let sessionId = generateId("omp");
   let currentProject = resolveProject();

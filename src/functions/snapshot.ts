@@ -22,6 +22,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { recordAudit } from "./audit.js";
 import { persistGraphRecords, validateGraphRecords } from "../state/graph-ingestion.js";
 import { flushIndexSave, getSearchIndex, indexRecords, vectorIndexRemove } from "./search.js";
+import { nameSession } from "./session-title.js";
 import { VERSION } from "../version.js";
 import { logger } from "../logger.js";
 const COMMIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
@@ -71,15 +72,11 @@ export function registerSnapshotFunction(
         const memories = await collectAll<Memory>(kv, KV.memories);
         const graphNodes = await collectAll<GraphNode>(kv, KV.graphNodes);
         const graphEdges = await collectAll<GraphEdge>(kv, KV.graphEdges);
-        const accessLogs = await kv
-          .list<AccessLogExport>(KV.accessLog)
-          .catch(() => [] as AccessLogExport[]);
+        const accessLogs = await kv.list<AccessLogExport>(KV.accessLog);
 
         const observations: Record<string, unknown[]> = {};
         for (const session of sessions) {
-          const obs = await kv
-            .list(KV.observations(session.id))
-            .catch(() => []);
+          const obs = await kv.list(KV.observations(session.id));
           if (obs.length > 0) {
             observations[session.id] = obs;
           }
@@ -102,11 +99,12 @@ export function registerSnapshotFunction(
           "utf-8",
         );
 
-        await gitExec(snapshotDir, ["add", "."]);
+        // The snapshot repo can overlap the data directory and have unrelated staged files.
+        await gitExec(snapshotDir, ["add", "--", "state.json"]);
 
         const message = data?.message || `Snapshot ${ts}`;
         try {
-          await gitExec(snapshotDir, ["commit", "-m", message]);
+          await gitExec(snapshotDir, ["commit", "--only", "-m", message, "--", "state.json"]);
         } catch (commitErr) {
           const errMsg =
             commitErr instanceof Error ? commitErr.message : String(commitErr);
@@ -240,6 +238,8 @@ export function registerSnapshotFunction(
           for (const log of archive.accessLogs ?? []) {
             await kv.set(KV.accessLog, log.memoryId, log);
           }
+          // Sessions from an older version have no title, and the naming at start runs only once per store.
+          for (const { id } of archive.sessions ?? []) await nameSession(kv, id);
         } catch (err) {
           restoreError = err;
         }
